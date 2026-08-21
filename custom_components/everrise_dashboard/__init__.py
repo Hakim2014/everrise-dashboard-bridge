@@ -6,6 +6,7 @@ import json
 import logging
 from pathlib import Path
 
+from homeassistant.components.panel_custom import async_register_panel
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
@@ -13,9 +14,27 @@ from .const import CONF_FILENAME, CONF_FOLDER, DEFAULT_FILENAME, DEFAULT_FOLDER,
 from .http import DashboardConfigView
 from .storage import resolve_config_path, write_json_atomic
 
+PLATFORMS: list[str] = []
+
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[str] = []
+# Registers the dashboard as a native Home Assistant panel — a custom
+# element Home Assistant mounts directly into its own already-authenticated
+# page, instead of the old `iframe` Lovelace card approach. That matters
+# because an iframe is a genuinely separate, unauthenticated browsing
+# context (it has to do its own OAuth login dance to get a token), which
+# the Companion App's WebView turned out not to support reliably in several
+# unrelated ways. A native panel has no separate context to authenticate:
+# Home Assistant hands it the current user's already-live `hass.connection`
+# / `hass.auth` directly (see the frontend's src/panel.tsx).
+#
+# The JS module is served from the same www/ folder the main dashboard app
+# already deploys to via `npm run build:ha` — vite.config.ts builds it as a
+# second, fixed-filename entry point (not content-hashed, since this path
+# is referenced literally here rather than through a generated index.html).
+PANEL_JS_URL = "/local/everrise-dashboard/panel.js"
+PANEL_WEBCOMPONENT_NAME = "everrise-dashboard-panel"
+PANEL_URL_PATH = "everrise"
 
 # Bundled alongside this file — ships inside custom_components/everrise_dashboard/
 # with every HACS install, same as manifest.json or the translations folder.
@@ -60,6 +79,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not hass.data[DOMAIN].get("view_registered"):
         hass.http.register_view(DashboardConfigView(hass))
         hass.data[DOMAIN]["view_registered"] = True
+
+    # Same one-time-per-process reasoning as the HTTP view above — panel
+    # registration has no "reload"/"update" story either (it's a straight
+    # call into the frontend's built-in panel table), so a config entry
+    # reload must not try to register the same frontend_url_path twice.
+    if not hass.data[DOMAIN].get("panel_registered"):
+        try:
+            await async_register_panel(
+                hass,
+                frontend_url_path=PANEL_URL_PATH,
+                webcomponent_name=PANEL_WEBCOMPONENT_NAME,
+                sidebar_title="EverRise",
+                sidebar_icon="mdi:home-lightning-bolt",
+                module_url=PANEL_JS_URL,
+                require_admin=False,
+                embed_iframe=False,
+                trust_external=False,
+            )
+        except ValueError:
+            # Home Assistant raises this if frontend_url_path is already
+            # registered (e.g. a second config entry reload within the same
+            # HA process, since there's no "unregister" to undo the first
+            # one) — not an error worth surfacing, the panel is already up.
+            _LOGGER.debug("Panel %s was already registered", PANEL_URL_PATH)
+        hass.data[DOMAIN]["panel_registered"] = True
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
