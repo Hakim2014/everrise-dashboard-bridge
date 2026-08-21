@@ -12,10 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from http import HTTPStatus
-from pathlib import Path
-from uuid import uuid4
 
 from aiohttp import web
 
@@ -23,37 +20,9 @@ from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 
 from .const import CONF_FILENAME, CONF_FOLDER, DEFAULT_FILENAME, DEFAULT_FOLDER, DOMAIN
+from .storage import read_json, resolve_config_path, write_json_atomic
 
 _LOGGER = logging.getLogger(__name__)
-
-
-def _base_dir(hass: HomeAssistant) -> Path:
-    return Path(hass.config.path(DOMAIN))
-
-
-def _resolve_config_path(hass: HomeAssistant, folder: str, filename: str) -> Path | None:
-    """Resolve the on-disk config path, rejecting anything that would
-    escape the integration's own base directory (defense in depth — the
-    folder/filename were already pattern-validated at config_flow time,
-    but a request-time re-check costs nothing)."""
-    base = _base_dir(hass).resolve()
-    candidate = (base / folder / filename).resolve()
-    try:
-        candidate.relative_to(base)
-    except ValueError:
-        return None
-    return candidate
-
-
-def _read_json(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _write_json_atomic(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp-{uuid4().hex}")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)  # atomic on POSIX and Windows; tmp is on the same filesystem
 
 
 class DashboardConfigView(HomeAssistantView):
@@ -88,14 +57,14 @@ class DashboardConfigView(HomeAssistantView):
                 HTTPStatus.SERVICE_UNAVAILABLE,
             )
         folder, filename = options
-        path = _resolve_config_path(self._hass, folder, filename)
+        path = resolve_config_path(self._hass, folder, filename)
         if path is None:
             return self.json_message("Invalid folder/filename configuration.", HTTPStatus.BAD_REQUEST)
         if not path.exists():
             return self.json_message(f"No config saved yet at {path}.", HTTPStatus.NOT_FOUND)
 
         try:
-            data = await self._hass.async_add_executor_job(_read_json, path)
+            data = await self._hass.async_add_executor_job(read_json, path)
         except (OSError, json.JSONDecodeError) as err:
             _LOGGER.error("Failed reading %s: %s", path, err)
             return self.json_message("Could not read the saved config file.", HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -116,7 +85,7 @@ class DashboardConfigView(HomeAssistantView):
                 HTTPStatus.SERVICE_UNAVAILABLE,
             )
         folder, filename = options
-        path = _resolve_config_path(self._hass, folder, filename)
+        path = resolve_config_path(self._hass, folder, filename)
         if path is None:
             return self.json_message("Invalid folder/filename configuration.", HTTPStatus.BAD_REQUEST)
 
@@ -132,7 +101,7 @@ class DashboardConfigView(HomeAssistantView):
             )
 
         try:
-            await self._hass.async_add_executor_job(_write_json_atomic, path, payload)
+            await self._hass.async_add_executor_job(write_json_atomic, path, payload)
         except OSError as err:
             _LOGGER.error("Failed writing %s: %s", path, err)
             return self.json_message("Could not save the config file.", HTTPStatus.INTERNAL_SERVER_ERROR)
